@@ -10,14 +10,16 @@ import java.sql.Timestamp;
 
 /**
  * Base for the NMS packet reports: copies one parent message table joined to
- * one packet table into an RPT_NMS_* table, for one division and one day.
+ * one packet table into a REPORT_NMS_* table, for one division and one day.
  *
  * The copy is a single INSERT ... SELECT on the server, so no rows travel
  * through Java. Re-runs are safe: the IGNORE_ROW_ON_DUPKEY_INDEX hint makes
  * Oracle skip any packet whose PACKET_ID is already in the target (it needs
  * the unique index on PACKET_ID from nms_report_ddl.sql).
  *
- * Subclasses only describe their tables and packet columns.
+ * Subclasses only describe their tables and packet columns. A job that also
+ * needs a sub-packet table (e.g. station_onboard -> Movement Authority)
+ * overrides extraJoin() and extraColumns().
  */
 public abstract class NmsPacketReportJob implements ReportJob {
 
@@ -32,6 +34,16 @@ public abstract class NmsPacketReportJob implements ReportJob {
 
     /** Packet columns copied as-is, in target-table order (after DATE_TIME). */
     protected abstract String[] packetColumns();
+
+    /**
+     * Optional extra LEFT JOIN(s) after the packet table, e.g. a sub-packet
+     * table. Use alias x for the joined table; the packet is alias p.
+     * Default: no extra join.
+     */
+    protected String extraJoin() { return ""; }
+
+    /** Columns read from alias x (see extraJoin) and copied under the same name. */
+    protected String[] extraColumns() { return new String[0]; }
 
     private volatile String sql;
 
@@ -70,23 +82,28 @@ public abstract class NmsPacketReportJob implements ReportJob {
             cols.append(", ").append(c);
             sel.append(", p.").append(c);
         }
+        for (String c : extraColumns()) {
+            cols.append(", ").append(c);
+            sel.append(", x.").append(c);
+        }
         cols.append(", STATION_ID, STATION_NAME, DIVISION, MESSAGE_SEQUENCE,"
-                  + " NMS_SYSTEM_ID, SYSTEM_VERSION, ACTIVE_RADIO");
+                + " NMS_SYSTEM_ID, SYSTEM_VERSION, ACTIVE_RADIO");
         sel.append(", m.STATIONARY_KAVACH_ID, s.NAME, m.DIVISION, m.MESSAGE_SEQUENCE,"
-                 + " m.NMS_SYSTEM_ID, m.SYSTEM_VERSION, m.").append(activeRadioColumn());
+                + " m.NMS_SYSTEM_ID, m.SYSTEM_VERSION, m.").append(activeRadioColumn());
 
         return "INSERT /*+ IGNORE_ROW_ON_DUPKEY_INDEX(" + table() + " (PACKET_ID)) */"
-             + " INTO " + table() + " (" + cols + ")"
-             + " SELECT " + sel
-             + " FROM " + parentTable() + " m"
-             + " JOIN " + packetTable() + " p"
-             + "   ON p.ID = TO_NUMBER(m.PACKET_DATA_ID)"
-             + " LEFT JOIN (SELECT KAVACH_SUB_SYSTEM_ID, MIN(NAME) AS NAME"
-             + "              FROM MST_STATION GROUP BY KAVACH_SUB_SYSTEM_ID) s"
-             + "   ON s.KAVACH_SUB_SYSTEM_ID = TO_NUMBER(m.STATIONARY_KAVACH_ID)"
-             + " WHERE m.PKT_TBL = ?"
-             + "   AND m.DIVISION = ?"
-             + "   AND m.DATE_TIME >= ?"
-             + "   AND m.DATE_TIME <  ?";
+                + " INTO " + table() + " (" + cols + ")"
+                + " SELECT " + sel
+                + " FROM " + parentTable() + " m"
+                + " JOIN " + packetTable() + " p"
+                + "   ON p.ID = TO_NUMBER(m.PACKET_DATA_ID)"
+                + extraJoin()
+                + " LEFT JOIN (SELECT KAVACH_SUB_SYSTEM_ID, MIN(NAME) AS NAME"
+                + "              FROM MST_STATION GROUP BY KAVACH_SUB_SYSTEM_ID) s"
+                + "   ON s.KAVACH_SUB_SYSTEM_ID = TO_NUMBER(m.STATIONARY_KAVACH_ID)"
+                + " WHERE m.PKT_TBL = ?"
+                + "   AND m.DIVISION = ?"
+                + "   AND m.DATE_TIME >= ?"
+                + "   AND m.DATE_TIME <  ?";
     }
 }
