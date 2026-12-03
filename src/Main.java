@@ -30,7 +30,13 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   eb                 -> REPORT_EB                         (ReportEbLoader)
  *   fsb                -> REPORT_FSB                        (ReportFSBLoader)
  *   tagmissing         -> SURAKSHA.REPORT_TAG_MISSING       (ReportTagMissingLoader)
- *   loco_movement_nms  -> SURAKSHA.REPORT_LOCO_MOVEMENT_NMS (LocoMovementNmsReportJob)
+ *   loco_movement_nms  -> SURAKSHA.REPORT_LOCO_MOVEMENT_NMS (LocoMovementNmsReportJob, disabled)
+ *   access_authority   -> REPORT_NMS_ACCESS_AUTHORITY       (NmsAccessAuthorityReportJob)
+ *   access_request     -> REPORT_NMS_ACCESS_REQUEST         (NmsAccessRequestReportJob)
+ *   addl_emergency     -> REPORT_NMS_ADDL_EMERGENCY         (NmsAdditionalEmergencyReportJob)
+ *   onboard_station    -> REPORT_NMS_ONBOARD_STATION        (NmsOnboardStationReportJob)
+ *   station_onboard    -> REPORT_NMS_STATION_ONBOARD        (NmsStationOnboardReportJob)
+ *                         + fills Movement Authority columns, also for old rows
  *
  * Designed to be started every 3 hours (systemd timer or cron):
  *   - with no dates it processes YESTERDAY + TODAY (up to now), so every run
@@ -143,7 +149,7 @@ public class Main {
                 first = last.minusDays(days);
             } else {
                 first = LocalDate.parse(dates.get(0));
-                last  = dates.size() == 2 ? LocalDate.parse(dates.get(0)) : first;
+                last  = dates.size() == 2 ? LocalDate.parse(dates.get(1)) : first;
             }
             if (last.isBefore(first)) throw new IllegalArgumentException("TO date is before FROM date");
         } catch (RuntimeException e) {
@@ -362,7 +368,8 @@ public class Main {
 
     private static void usage() {
         System.err.println("""
-            Usage: java Main [FROM [TO]] [--jobs=collision,eb,fsb,tagmissing,loco_movement_nms]
+            Usage: java Main [FROM [TO]] [--jobs=collision,eb,fsb,tagmissing,access_authority,access_request,
+                                         addl_emergency,onboard_station,station_onboard]
                              [--divisions=A,B] [--threads=4] [--days=1] [--timeout=1800] [--ping]
               no dates   -> today and the N days before it (default 1 = yesterday + today)
               FROM       -> that one day (yyyy-MM-dd)

@@ -5,21 +5,32 @@ import report.ReportJob;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 
 /**
  * Base for the NMS packet reports: copies one parent message table joined to
  * one packet table into a REPORT_NMS_* table, for one division and one day.
  *
- * The copy is a single INSERT ... SELECT on the server, so no rows travel
- * through Java. Re-runs are safe: the IGNORE_ROW_ON_DUPKEY_INDEX hint makes
- * Oracle skip any packet whose PACKET_ID is already in the target (it needs
- * the unique index on PACKET_ID from nms_report_ddl.sql).
+ * Step 1 - INSERT new packets (single INSERT ... SELECT on the server).
+ *          Re-runs are safe: IGNORE_ROW_ON_DUPKEY_INDEX skips any PACKET_ID
+ *          that is already in the target (needs the unique index on PACKET_ID).
  *
- * Subclasses only describe their tables and packet columns. A job that also
- * needs a sub-packet table (e.g. station_onboard -> Movement Authority)
- * overrides extraJoin() and extraColumns().
+ * Step 2 - only for jobs with a sub-packet table (extraJoin / extraColumns):
+ *          UPDATE rows that are already in the target for the same
+ *          division-day, so old rows get the sub-packet columns too
+ *          (e.g. rows loaded before a column was added to the table).
+ *          Only rows whose values really differ are updated.
+ *
+ * Columns: at the first task of a run the job reads the target table's
+ * columns and uses only the extraColumns() that exist there. Add a column to
+ * the table and the next run fills it - for new AND old rows - with no Java
+ * change; a column that is not in the table can never break the load.
  */
 public abstract class NmsPacketReportJob implements ReportJob {
 
@@ -32,7 +43,7 @@ public abstract class NmsPacketReportJob implements ReportJob {
     /** Parent column copied into ACTIVE_RADIO. */
     protected abstract String activeRadioColumn();
 
-    /** Packet columns copied as-is, in target-table order (after DATE_TIME). */
+    /** Packet columns copied as-is (after DATE_TIME). */
     protected abstract String[] packetColumns();
 
     /**
@@ -42,18 +53,26 @@ public abstract class NmsPacketReportJob implements ReportJob {
      */
     protected String extraJoin() { return ""; }
 
-    /** Columns read from alias x (see extraJoin) and copied under the same name. */
+    /**
+     * Every column the sub-packet (alias x) has, copied under the same name.
+     * The ones that are not in the target table are skipped automatically.
+     */
     protected String[] extraColumns() { return new String[0]; }
 
-    private volatile String sql;
+    private volatile String insertSql;
+    private volatile String fillSql;          // "" = nothing to fill
 
     @Override
     public int load(Connection conn, JobContext ctx) throws SQLException {
+        prepare(conn);
+
         // One task = one division-day: [day 00:00, next day 00:00)
         Timestamp from = Timestamp.valueOf(ctx.day().atStartOfDay());
         Timestamp to   = Timestamp.valueOf(ctx.day().plusDays(1).atStartOfDay());
 
-        try (PreparedStatement ps = conn.prepareStatement(sql())) {
+        int rows;
+        // Step 1: new packets
+        try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
             // To use Main's --timeout here, add the line below with your
             // JobContext's accessor for it (the 4th constructor argument):
             // ps.setQueryTimeout(ctx.timeoutSec());
@@ -61,28 +80,68 @@ public abstract class NmsPacketReportJob implements ReportJob {
             ps.setString(2, ctx.division());
             ps.setTimestamp(3, from);
             ps.setTimestamp(4, to);
-            return ps.executeUpdate();
+            rows = ps.executeUpdate();
+        }
+
+        // Step 2: fill sub-packet columns of rows already in the table
+        if (!fillSql.isEmpty()) {
+            try (PreparedStatement ps = conn.prepareStatement(fillSql)) {
+                // ps.setQueryTimeout(ctx.timeoutSec());
+                ps.setString(1, ctx.division());
+                ps.setTimestamp(2, from);
+                ps.setTimestamp(3, to);
+                rows += ps.executeUpdate();
+            }
+        }
+        return rows;
+    }
+
+    /** Builds both statements once per run (first task of this job). */
+    private void prepare(Connection conn) throws SQLException {
+        if (insertSql != null) return;
+        synchronized (this) {
+            if (insertSql != null) return;
+            List<String> extra = existingExtraColumns(conn);
+            fillSql   = extra.isEmpty() ? "" : buildFillSql(extra);
+            insertSql = buildInsertSql(extra);
         }
     }
 
-    /** The INSERT ... SELECT, built once per job. */
-    final String sql() {
-        String s = sql;
-        if (s == null) {
-            s = buildSql();
-            sql = s;
+    /** extraColumns() that exist in table(), in the order of extraColumns(). */
+    private List<String> existingExtraColumns(Connection conn) throws SQLException {
+        List<String> out = new ArrayList<>();
+        String[] wanted = extraColumns();
+        if (wanted.length == 0) return out;
+
+        Set<String> inTable = new HashSet<>();
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT COLUMN_NAME FROM ALL_TAB_COLUMNS"
+                        + " WHERE OWNER = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND TABLE_NAME = ?")) {
+            ps.setString(1, table().toUpperCase());
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) inTable.add(rs.getString(1));
+            }
         }
-        return s;
+        if (inTable.isEmpty()) {
+            // Table not visible in the current schema (synonym / other owner):
+            // use the full list; Oracle reports any missing column clearly.
+            return List.of(wanted);
+        }
+        for (String c : wanted) {
+            if (inTable.contains(c.toUpperCase())) out.add(c);
+        }
+        return out;
     }
 
-    private String buildSql() {
+    /** Step 1: INSERT new packets of one division-day. Binds: PKT_TBL, DIVISION, FROM, TO. */
+    private String buildInsertSql(List<String> extra) {
         StringBuilder cols = new StringBuilder("PACKET_ID, DATE_TIME");
         StringBuilder sel  = new StringBuilder("p.ID, m.DATE_TIME");
         for (String c : packetColumns()) {
             cols.append(", ").append(c);
             sel.append(", p.").append(c);
         }
-        for (String c : extraColumns()) {
+        for (String c : extra) {
             cols.append(", ").append(c);
             sel.append(", x.").append(c);
         }
@@ -106,4 +165,38 @@ public abstract class NmsPacketReportJob implements ReportJob {
                 + "   AND m.DATE_TIME >= ?"
                 + "   AND m.DATE_TIME <  ?";
     }
+
+    /**
+     * Step 2: fill the extra columns of rows already in the target, for one
+     * division-day. Starts from the (small) report table and reaches the packet
+     * and sub-packet rows by ID, so it never scans the big source tables.
+     * Binds: DIVISION, FROM, TO.
+     */
+    private String buildFillSql(List<String> extra) {
+        StringBuilder sel = new StringBuilder("t.PACKET_ID");
+        StringBuilder set = new StringBuilder();
+        StringBuilder chg = new StringBuilder();
+        for (String c : extra) {
+            sel.append(", x.").append(c);
+            set.append(set.length() == 0 ? "" : ", ").append("r.").append(c).append(" = s.").append(c);
+            chg.append(chg.length() == 0 ? "" : " OR ")
+                    .append("DECODE(r.").append(c).append(", s.").append(c).append(", 0, 1) = 1");
+        }
+        return "MERGE INTO " + table() + " r"
+                + " USING (SELECT " + sel
+                + "          FROM " + table() + " t"
+                + "          JOIN " + packetTable() + " p"
+                + "            ON p.ID = t.PACKET_ID"
+                + extraJoin()
+                + "         WHERE t.DIVISION = ?"
+                + "           AND t.DATE_TIME >= ?"
+                + "           AND t.DATE_TIME <  ?) s"
+                + " ON (r.PACKET_ID = s.PACKET_ID)"
+                + " WHEN MATCHED THEN UPDATE SET " + set
+                + " WHERE " + chg;
+    }
+
+    /** For tests / logging: the statements this job runs (after the first load). */
+    final String insertSql() { return insertSql; }
+    final String fillSql()   { return fillSql; }
 }
